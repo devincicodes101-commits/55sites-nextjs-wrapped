@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
+import { CATALOG_PRICING } from "@/lib/catalog-pricing";
 import { officeState, OFFICE_HOURS_CONFIG } from "@/lib/office-hours";
+import { buildServiceList, loadVoiceCatalog } from "@/lib/voice-catalog";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 /**
  * "Is the office open?" for the phone agent.
@@ -10,18 +13,42 @@ export const runtime = "nodejs";
  * routing in front of it — the assistant asks this at the start of every call and
  * transfers the caller to a human when the team is in.
  *
+ * The answer also carries the live service list from Base44. The agent calls this
+ * first on every call, phone or website, so a service added in the CRM reaches the
+ * agent without a prompt edit. Website calls never pass through the
+ * assistant-request webhook, so {{service_list}} alone left them with no list.
+ *
  * Hours are Europe/London so BST is handled without us tracking the clock change.
  */
-/** Vapi reads `result` aloud to the model, so it must say what to DO. */
-function spokenResult(isOpen: boolean, clock: string) {
-  return isOpen
-    ? `OPEN. The team are in the office right now (${clock} UK time) and they handle daytime enquiries themselves. Do NOT quote and do NOT ask for measurements or the site address. Tell the caller the team are in and someone will call them straight back, take only their full name, phone number and a short description of the work, then call send_quote with those details and NO services so the lead is logged. Then end the call politely.`
-    : `CLOSED. The office is closed right now (${clock} UK time). Handle the call yourself: take their details and produce the quotation as normal.`;
+
+/** The live list, or the snapshot if Base44 fails. Never throws: the call must go on. */
+async function liveServiceList(): Promise<string> {
+  const started = Date.now();
+  try {
+    const catalog = await loadVoiceCatalog();
+    console.log(`[office-hours] catalog=${catalog.source} services=${catalog.services.length} ms=${Date.now() - started}`);
+    return buildServiceList(catalog.services);
+  } catch (err) {
+    console.error("[office-hours] catalog=snapshot, building the list failed:", err);
+    return buildServiceList(CATALOG_PRICING);
+  }
 }
 
-function respond(toolCallId: string | null) {
+/** Vapi reads `result` aloud to the model, so it must say what to DO. */
+function spokenResult(isOpen: boolean, clock: string, serviceList: string) {
+  const state = isOpen
+    ? `OPEN. The team are in the office right now (${clock} UK time) and they handle daytime enquiries themselves. Do NOT quote and do NOT ask for measurements or the site address. Tell the caller the team are in and someone will call them straight back, take only their full name, phone number and a short description of the work, then call send_quote with those details and NO services so the lead is logged. Then end the call politely.`
+    : `CLOSED. The office is closed right now (${clock} UK time). Handle the call yourself: take their details and produce the quotation as normal.`;
+  const use = isOpen
+    ? "Use it only to tell the caller whether we do the work they mention. Do not quote while the office is open."
+    : "These are the only services you can quote. Copy names to send_quote character for character.";
+  return `${state}\n\nSERVICE LIST (live from the CRM, one service per line: service name | what to ask for | short description). ${use}\n${serviceList}`;
+}
+
+async function respond(toolCallId: string | null) {
   const { isOpen, clock } = officeState();
-  const spoken = spokenResult(isOpen, clock);
+  const serviceList = await liveServiceList();
+  const spoken = spokenResult(isOpen, clock, serviceList);
   if (toolCallId) {
     return NextResponse.json({ results: [{ toolCallId, result: spoken }] });
   }
@@ -47,7 +74,7 @@ export async function POST(request: Request) {
   return respond(typeof id === "string" ? id : null);
 }
 
-/** Plain GET so the hours can be checked in a browser. */
+/** Plain GET so the hours and the agent's service list can be checked in a browser. */
 export async function GET() {
   return respond(null);
 }

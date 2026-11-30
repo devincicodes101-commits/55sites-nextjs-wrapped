@@ -10,7 +10,9 @@ Work through this in order. The order matters: a secret set in Vercel before Vap
 
 ## 2. Make a copy of the assistant
 
-The new prompt uses `{{service_list}}`, which only gets filled in for calls that come through `/api/vapi-assistant`. On the main number's fixed assistant, the agent would see the placeholder instead of any services.
+Update (Dec 2026): the prompt no longer uses `{{service_list}}`. Website calls start the assistant directly and never pass through `/api/vapi-assistant`, so they got the bare placeholder and no services. `check_office_hours`, which the agent calls first on every call, now returns the live service list, so website calls, a fixed assistant on a number, and the assistant-request route all see the same list. `GET /api/office-hours` shows exactly what the agent gets.
+
+The steps below describe the original rollout.
 
 - [ ] Duplicate the live assistant in Vapi.
 - [ ] Paste `system-prompt.updated.md` onto the **copy** only.
