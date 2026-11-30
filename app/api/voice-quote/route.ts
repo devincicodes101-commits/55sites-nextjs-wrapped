@@ -7,6 +7,7 @@ import {
 } from "@/lib/base44";
 import { loadCatalogServices } from "@/lib/catalog-pricing";
 import { createAndSendCrmQuote, createCrmLead, isCrmConfigured } from "@/lib/crm";
+import { checkEmailAgainstSpelling } from "@/lib/email-spelling";
 import { assessEnquiryItems } from "@/lib/enquiry-quote";
 import { officeState } from "@/lib/office-hours";
 import { rejectUnlessFromVapi } from "@/lib/vapi-auth";
@@ -46,12 +47,21 @@ type Trace = { callId: string | null; outcome: string; services: TraceService[] 
 const NAME_RETRY_TTL_MS = 30 * 60 * 1000;
 const nameRetries = new Map<string, number>();
 
-function hasNameRetry(key: string | null): boolean {
+// Calls where the agent has been told its email doesn't match the spelling the caller
+// confirmed. A second mismatch on the same call is sent as given, so a spelling the
+// check can't read never blocks a quote for good.
+const emailRetries = new Map<string, number>();
+
+function hasRetry(retries: Map<string, number>, key: string | null): boolean {
   const now = Date.now();
-  nameRetries.forEach((expires, k) => {
-    if (expires < now) nameRetries.delete(k);
+  retries.forEach((expires, k) => {
+    if (expires < now) retries.delete(k);
   });
-  return key != null && nameRetries.has(key);
+  return key != null && retries.has(key);
+}
+
+function hasNameRetry(key: string | null): boolean {
+  return hasRetry(nameRetries, key);
 }
 
 function notOnListMessage(unmatched: { name: string; closest: string[] }[]): string {
@@ -297,6 +307,24 @@ async function handle(request: Request, trace: Trace) {
       trace.outcome = "need_email";
       return reply(toolCallId, "I need a valid email address before I can send the quotation.");
     }
+
+    // The caller confirmed the spelling, not the address the agent wrote from it.
+    const spelling = arg("customerEmailSpelling");
+    if (spelling) {
+      const check = checkEmailAgainstSpelling(customerEmail, spelling);
+      if (!check.ok && !hasRetry(emailRetries, retryKey)) {
+        if (retryKey) emailRetries.set(retryKey, Date.now() + NAME_RETRY_TTL_MS);
+        trace.outcome = "email_mismatch";
+        return reply(
+          toolCallId,
+          `The email "${customerEmail}" doesn't match the spelling the caller confirmed, which gives "${check.spelled}". Nothing has been sent. Build customerEmail again from the confirmed spelling, character for character, and call send_quote again with all the same details. Don't ask the caller again.`,
+        );
+      }
+      if (!check.ok) {
+        console.warn(`[voice-quote] call=${trace.callId ?? "none"} email still differs from its spelling after a retry; sending as given`);
+      }
+    }
+    if (retryKey) emailRetries.delete(retryKey);
 
     if (retryKey) nameRetries.delete(retryKey);
 
