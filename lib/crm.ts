@@ -212,6 +212,9 @@ export async function createCrmQuote(input: CrmQuoteInput): Promise<string | nul
           customer_id: customerId,
           customer_name: customerName,
           customer_email: input.customerEmail,
+          // Without this a returning customer's quote has no number for reps to call:
+          // the Customer record only gets the phone when it is first created.
+          customer_phone: input.customerPhone || "",
           customer_address: input.customerAddress || "",
           subtotal: input.quote.subtotal_gbp,
           vat_rate: 20,
