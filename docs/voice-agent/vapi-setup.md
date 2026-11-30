@@ -89,3 +89,14 @@ These came from search results rather than the full docs:
 - `assistant-request` must be answered within 7.5 seconds, and the dashboard's timeout setting doesn't apply to it.
 - The response has `assistantId` and `assistantOverrides.variableValues` at the top level. An `error` field is spoken to the caller, and the backend uses it if `VAPI_ASSISTANT_ID` is missing.
 - A phone number's server URL may be set as `serverUrl` or `server.url` depending on the API version. The dashboard handles this for you.
+
+## Call ending (Dec 2026)
+
+Set on the live assistant in Vapi, not in this repo:
+
+- Hook `customer.speech.timeout` at 5 s: says "Are you still there?" (up to 3 times, reset when the caller speaks).
+- Hook `customer.speech.timeout` at 10 s: says "I can't hear anyone on the line, so I'll end the call now. Please call back any time." and runs `endCall`.
+- `endCallPhrases: ["goodbye"]`: the prompt's closing line ends in "Goodbye.", which hangs up after it is spoken.
+- `silenceTimeoutSeconds: 10` as a backstop. `messagePlan.idleMessages` is empty.
+
+Use hooks for the idle prompt, not `messagePlan.idleMessages`. Tested on a silent web call: every idle message restarts `silenceTimeoutSeconds`, so with three idle messages a silent caller was only cut off after about 32 s. The 5 s hook does not restart the 10 s hook. A silent call now ends about 10 s after the greeting. Vapi switches hooks off while a tool call runs, so a quote being priced is never cut off.
