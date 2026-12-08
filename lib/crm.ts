@@ -301,3 +301,75 @@ export async function createAndSendCrmQuote(
 
   return { quoteId, sent };
 }
+
+export type CrmLeadRecord = {
+  id: string;
+  notes?: string;
+  phone?: string;
+  email?: string;
+  converted_to_quote_id?: string | null;
+  created_date?: string;
+};
+
+/**
+ * The newest Lead for this phone number or email, if it was created in the last
+ * `withinMs`. Used to add to the enquiry the phone agent logged earlier on the same
+ * call; the time limit stops a note landing on a returning customer's old lead.
+ */
+export async function findRecentCrmLead(
+  match: { phone?: string; email?: string },
+  withinMs = 2 * 60 * 60 * 1000,
+): Promise<CrmLeadRecord | null> {
+  const appId = process.env.BASE44_CRM_APP_ID!;
+  const queries: Record<string, string>[] = [];
+  if (match.phone) queries.push({ phone: match.phone });
+  if (match.email) queries.push({ email: match.email });
+
+  for (const query of queries) {
+    try {
+      const q = encodeURIComponent(JSON.stringify(query));
+      const res = await fetch(`${ENTITIES_BASE}/apps/${appId}/entities/Lead?q=${q}&sort=-created_date&limit=1`, {
+        headers: crmHeaders(),
+      });
+      if (!res.ok) {
+        console.error("findRecentCrmLead failed:", res.status, await res.text().catch(() => ""));
+        continue;
+      }
+      const rows = (await res.json()) as CrmLeadRecord[];
+      const lead = Array.isArray(rows) ? rows[0] : null;
+      if (!lead?.id) continue;
+      // Base44 dates come without a zone and are UTC.
+      const created = lead.created_date
+        ? Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(lead.created_date) ? lead.created_date : `${lead.created_date}Z`)
+        : NaN;
+      if (Number.isFinite(created) && Date.now() - created <= withinMs) return lead;
+    } catch (err) {
+      console.error("findRecentCrmLead error:", err);
+    }
+  }
+  return null;
+}
+
+/** Update some fields on a CRM record. Returns whether it worked. */
+export async function updateCrmRecord(
+  entity: "Lead" | "Quote",
+  id: string,
+  fields: Record<string, unknown>,
+): Promise<boolean> {
+  try {
+    const appId = process.env.BASE44_CRM_APP_ID!;
+    const res = await fetch(`${ENTITIES_BASE}/apps/${appId}/entities/${entity}/${id}`, {
+      method: "PUT",
+      headers: crmHeaders(),
+      body: JSON.stringify(fields),
+    });
+    if (!res.ok) {
+      console.error(`updateCrmRecord ${entity} failed:`, res.status, await res.text().catch(() => ""));
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error(`updateCrmRecord ${entity} error:`, err);
+    return false;
+  }
+}

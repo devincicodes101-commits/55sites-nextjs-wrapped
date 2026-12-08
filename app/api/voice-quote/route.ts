@@ -10,8 +10,11 @@ import { createAndSendCrmQuote, createCrmLead, isCrmConfigured } from "@/lib/crm
 import { checkEmailAgainstSpelling } from "@/lib/email-spelling";
 import { assessEnquiryItems } from "@/lib/enquiry-quote";
 import { officeState } from "@/lib/office-hours";
+import { describePhoneProblem, normaliseUkPhone, ukPhoneProblem } from "@/lib/uk-phone";
 import { rejectUnlessFromVapi } from "@/lib/vapi-auth";
+import { argReader, hasRetry, RETRY_TTL_MS, toolReply as reply, unwrapToolCall } from "@/lib/vapi-tool";
 import { resolveServiceName } from "@/lib/voice-catalog";
+import { rateSentence } from "@/lib/voice-rates";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -42,9 +45,7 @@ type TraceService = { asked: string; quantity: unknown; resolved?: string; match
 type Trace = { callId: string | null; outcome: string; services: TraceService[] };
 
 // Calls where the agent has been told a name isn't on the list, so a second miss
-// goes to the team. Held per server instance: if a retry lands on another instance
-// the agent is simply told again, and the prompt limits how often it retries.
-const NAME_RETRY_TTL_MS = 30 * 60 * 1000;
+// goes to the team.
 const nameRetries = new Map<string, number>();
 
 // Calls where the agent has been told its email doesn't match the spelling the caller
@@ -52,13 +53,11 @@ const nameRetries = new Map<string, number>();
 // check can't read never blocks a quote for good.
 const emailRetries = new Map<string, number>();
 
-function hasRetry(retries: Map<string, number>, key: string | null): boolean {
-  const now = Date.now();
-  retries.forEach((expires, k) => {
-    if (expires < now) retries.delete(k);
-  });
-  return key != null && retries.has(key);
-}
+// Calls where the agent has been sent back once for a one-word name or a phone
+// number that can't be a UK one. Each is asked about once; a second attempt goes
+// through as given, so an unusual but real name or number is never blocked.
+const fullNameRetries = new Map<string, number>();
+const phoneRetries = new Map<string, number>();
 
 function hasNameRetry(key: string | null): boolean {
   return hasRetry(nameRetries, key);
@@ -73,41 +72,6 @@ function notOnListMessage(unmatched: { name: string; closest: string[] }[]): str
     )
     .join(" ");
   return `${names} Nothing has been priced or logged yet. Call send_quote again with the exact name, copied character for character, and all the same details. If more than one name could fit, ask the caller which one first. If none of them fit, call send_quote again with the same words and the team will follow it up.`;
-}
-
-/**
- * Vapi posts tool calls wrapped in its own envelope and expects
- * `{ results: [{ toolCallId, result }] }` back. Accept that shape, and also a
- * plain JSON body so the endpoint can be tested with curl.
- */
-function unwrap(body: Record<string, unknown>): {
-  args: Record<string, unknown>;
-  toolCallId: string | null;
-} {
-  const message = body.message as { toolCalls?: unknown[] } | undefined;
-  const call = Array.isArray(message?.toolCalls) ? (message!.toolCalls[0] as Record<string, unknown>) : null;
-  if (!call) return { args: body, toolCallId: null };
-
-  const fn = (call.function ?? {}) as { arguments?: unknown };
-  let args: Record<string, unknown> = {};
-  if (typeof fn.arguments === "string") {
-    try {
-      args = JSON.parse(fn.arguments) as Record<string, unknown>;
-    } catch {
-      args = {};
-    }
-  } else if (fn.arguments && typeof fn.arguments === "object") {
-    args = fn.arguments as Record<string, unknown>;
-  }
-  return { args, toolCallId: typeof call.id === "string" ? call.id : null };
-}
-
-/** Vapi reads `result` aloud, so it must be a short spoken sentence. */
-function reply(toolCallId: string | null, spoken: string, extra: Record<string, unknown> = {}) {
-  if (toolCallId) {
-    return NextResponse.json({ results: [{ toolCallId, result: spoken }] });
-  }
-  return NextResponse.json({ ok: true, message: spoken, ...extra });
 }
 
 export async function POST(request: Request) {
@@ -134,28 +98,51 @@ async function handle(request: Request, trace: Trace) {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  const { args, toolCallId } = unwrap(body);
-
-  // Vapi sends whatever the tool schema declares, so tolerate snake_case too —
-  // a schema edited to site_address would otherwise silently drop the address.
-  const arg = (camel: string) => {
-    const snake = camel.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
-    return String(args[camel] ?? args[snake] ?? "").trim();
-  };
+  const { args, toolCallId, callId } = unwrapToolCall(body);
+  const arg = argReader(args);
   const customerName = arg("customerName");
   const customerEmail = arg("customerEmail");
-  const customerPhone = arg("customerPhone");
+  const givenPhone = arg("customerPhone");
+  const customerPhone = givenPhone ? normaliseUkPhone(givenPhone) : "";
   const siteAddress = arg("siteAddress");
   const notes = arg("notes");
   const rawServices: VoiceService[] = Array.isArray(args.services) ? (args.services as VoiceService[]) : [];
 
-  const vapiCall = (body.message as { call?: { id?: unknown } } | undefined)?.call;
-  trace.callId = typeof vapiCall?.id === "string" ? vapiCall.id : null;
+  trace.callId = callId;
   trace.services = rawServices.map((s) => ({ asked: String(s.service || "").trim(), quantity: s.quantity ?? null }));
   const unpriced = (reason: string) => trace.services.forEach((s) => (s.reason = reason));
   // Identifies this call between send_quote attempts. Contact details are only the
   // fallback for a request with no Vapi call id, such as a curl test.
   const retryKey = trace.callId ?? (customerPhone || customerEmail || null);
+
+  // A test caller called Paul Gregory went out on quotes as "Paul" and as a misheard
+  // surname: ask once for a surname before anything is logged or sent.
+  const nameWords = customerName.split(/\s+/).filter(Boolean);
+  if (nameWords.length === 1 && !hasRetry(fullNameRetries, retryKey)) {
+    if (retryKey) fullNameRetries.set(retryKey, Date.now() + RETRY_TTL_MS);
+    trace.outcome = "need_full_name";
+    unpriced("waiting for a full name");
+    return reply(
+      toolCallId,
+      `Only one name was given ("${customerName}"). Nothing has been logged or sent yet. Ask the caller for their surname, following the NAME steps, then call send_quote again with the full name and all the same details. If they only want to give one name, call send_quote again with it unchanged.`,
+    );
+  }
+  if (retryKey) fullNameRetries.delete(retryKey);
+
+  const phoneProblem = customerPhone ? ukPhoneProblem(customerPhone) : null;
+  if (phoneProblem && !hasRetry(phoneRetries, retryKey)) {
+    if (retryKey) phoneRetries.set(retryKey, Date.now() + RETRY_TTL_MS);
+    trace.outcome = "phone_to_check";
+    unpriced("waiting for the phone number to be checked");
+    return reply(
+      toolCallId,
+      `The phone number "${customerPhone}" doesn't look like a complete UK number: it ${describePhoneProblem(phoneProblem)}. Nothing has been logged or sent yet. Read the number back to the caller in small groups and ask them to check it. Never mention how many digits it has. Then call send_quote again with the corrected number and all the same details, or with the same number if they say it's right.`,
+    );
+  }
+  if (phoneProblem) {
+    console.warn(`[voice-quote] call=${trace.callId ?? "none"} phone still ${phoneProblem} after a retry; saving as given`);
+  }
+  if (retryKey) phoneRetries.delete(retryKey);
 
   const hasEmail = Boolean(customerEmail && customerEmail.includes("@"));
 
@@ -240,7 +227,7 @@ async function handle(request: Request, trace: Trace) {
     // A name we don't recognise is usually the agent shortening it, so give it the
     // chance to correct that before anything is priced or logged.
     if (unmatched.length > 0 && !hasNameRetry(retryKey)) {
-      if (retryKey) nameRetries.set(retryKey, Date.now() + NAME_RETRY_TTL_MS);
+      if (retryKey) nameRetries.set(retryKey, Date.now() + RETRY_TTL_MS);
       trace.outcome = "name_not_on_list";
       unpriced("waiting for a name from the list");
       return reply(toolCallId, notOnListMessage(unmatched));
@@ -313,7 +300,7 @@ async function handle(request: Request, trace: Trace) {
     if (spelling) {
       const check = checkEmailAgainstSpelling(customerEmail, spelling);
       if (!check.ok && !hasRetry(emailRetries, retryKey)) {
-        if (retryKey) emailRetries.set(retryKey, Date.now() + NAME_RETRY_TTL_MS);
+        if (retryKey) emailRetries.set(retryKey, Date.now() + RETRY_TTL_MS);
         trace.outcome = "email_mismatch";
         return reply(
           toolCallId,
@@ -404,8 +391,12 @@ async function handle(request: Request, trace: Trace) {
     const skippedLine = assessment.skipped.length
       ? ` I couldn't price ${assessment.skipped.join(" or ")} automatically, so our team will quote ${assessment.skipped.length > 1 ? "those" : "that"} separately and call you back.`
       : "";
+    const rates = quote.line_items
+      .map((line) => rateSentence(line, catalog.find((s) => s.name === line.catalog_name)))
+      .join("; ");
+    const ratesLine = rates ? ` RATES (only if the caller asks for a rate or how the price was worked out): ${rates}.` : "";
 
-    return reply(toolCallId, `That comes to ${total} including VAT. ${delivery}${skippedLine}`, {
+    return reply(toolCallId, `That comes to ${total} including VAT. ${delivery}${skippedLine}${ratesLine}`, {
       quoteRef,
       totalGbp: quote.total_gbp,
       emailSent,

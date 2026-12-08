@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { CATALOG_PRICING } from "@/lib/catalog-pricing";
-import { officeState, OFFICE_HOURS_CONFIG } from "@/lib/office-hours";
+import { describeOfficeHours, officeState, OFFICE_HOURS_CONFIG } from "@/lib/office-hours";
 import { buildServiceList, loadVoiceCatalog } from "@/lib/voice-catalog";
 
 export const runtime = "nodejs";
@@ -42,7 +42,8 @@ function spokenResult(isOpen: boolean, clock: string, serviceList: string) {
   const use = isOpen
     ? "Use it only to tell the caller whether we do the work they mention. Do not quote while the office is open."
     : "These are the only services you can quote. Copy names to send_quote character for character.";
-  return `${state}\n\nSERVICE LIST (live from the CRM, one service per line: service name | what to ask for | short description). ${use}\n${serviceList}`;
+  const hours = `OFFICE HOURS: ${describeOfficeHours()}. If the caller asks when the office is open, tell them that. For bank holidays and Christmas, say the team can confirm.`;
+  return `${state}\n\n${hours}\n\nSERVICE LIST (live from the CRM, one service per line: service name | what to ask for | short description). ${use}\n${serviceList}`;
 }
 
 async function respond(toolCallId: string | null) {

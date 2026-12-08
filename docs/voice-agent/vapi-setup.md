@@ -100,3 +100,18 @@ Set on the live assistant in Vapi, not in this repo:
 - `silenceTimeoutSeconds: 10` as a backstop. `messagePlan.idleMessages` is empty.
 
 Use hooks for the idle prompt, not `messagePlan.idleMessages`. Tested on a silent web call: every idle message restarts `silenceTimeoutSeconds`, so with three idle messages a silent caller was only cut off after about 32 s. The 5 s hook does not restart the 10 s hook. A silent call now ends about 10 s after the greeting. Vapi switches hooks off while a tool call runs, so a quote being priced is never cut off.
+
+## Model settings and add_note (Dec 2026)
+
+Set on the live assistant in Vapi:
+
+- `model.maxTokens: 1500` and `model.reasoningEffort: "low"`. Without a cap set, Vapi uses 250 output tokens, and the model's reasoning counts against it. On busy turns it used the whole 250 thinking and said nothing: Vapi logs "LLM response empty" (`assistant.model.responseEmpty`, reason `no-output`). The caller heard silence, then "Are you still there?"; on one test call the agent never spoke again.
+- Tool `add_note` → `POST /api/voice-note`, with the same `x-vapi-secret` as send_quote. Adds what the caller says after send_quote (a dog on site, access, a corrected phone number) to the lead logged earlier on the call, found by phone or email in the last two hours. If no lead is found, it logs a new one.
+
+send_quote now also:
+
+- asks once for a surname when only one name is sent;
+- asks once for a phone number that can't be a UK one (no leading 0, too short or too long) to be checked, and turns +44 into 0;
+- ends its result with RATES, the rate per m², metre or item, for when the caller asks.
+
+`check_office_hours` gives the opening hours in words, from `OFFICE_OPEN_DAYS` and the hour settings.
