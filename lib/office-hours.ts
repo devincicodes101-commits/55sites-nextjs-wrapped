@@ -31,3 +31,32 @@ export function officeState(): { isOpen: boolean; clock: string } {
 }
 
 export const OFFICE_HOURS_CONFIG = { OPEN_HOUR, CLOSE_HOUR, OPEN_DAYS };
+
+const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+function hourLabel(hour: number): string {
+  if (hour === 0 || hour === 24) return "midnight";
+  if (hour === 12) return "midday";
+  return hour < 12 ? `${hour}am` : `${hour - 12}pm`;
+}
+
+/**
+ * The opening hours in words, e.g. "Monday to Saturday, 9am to 5pm UK time". Built
+ * from the same settings as officeState(); the agent guessed "Monday to Friday" when
+ * a caller asked, because nothing told it.
+ */
+export function describeOfficeHours(): string {
+  const days = Array.from(new Set(OPEN_DAYS))
+    .filter((d) => d >= 0 && d <= 6)
+    .sort((a, b) => a - b);
+  const consecutive = days.every((d, i) => i === 0 || d === days[i - 1] + 1);
+  const dayText =
+    days.length === 0
+      ? "no days"
+      : days.length === 1
+        ? DAY_NAMES[days[0]]
+        : consecutive
+          ? `${DAY_NAMES[days[0]]} to ${DAY_NAMES[days[days.length - 1]]}`
+          : days.map((d) => DAY_NAMES[d]).join(", ");
+  return `${dayText}, ${hourLabel(OPEN_HOUR)} to ${hourLabel(CLOSE_HOUR)} UK time`;
+}
